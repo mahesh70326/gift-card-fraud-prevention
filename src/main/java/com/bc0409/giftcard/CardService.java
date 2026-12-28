@@ -1,0 +1,14 @@
+package com.bc0409.giftcard;
+import java.math.BigDecimal;import java.security.*;import java.util.*;
+import org.springframework.http.*;import org.springframework.stereotype.Service;import org.springframework.transaction.annotation.Transactional;import org.springframework.security.crypto.password.PasswordEncoder;
+@Service public class CardService {
+ private final CardRepository cards;private final AuditRepository audits;private final PasswordEncoder encoder;private final SecureRandom random=new SecureRandom();
+ public CardService(CardRepository cards,AuditRepository audits,PasswordEncoder encoder){this.cards=cards;this.audits=audits;this.encoder=encoder;}
+ private String randomHex(int bytes){byte[] b=new byte[bytes];random.nextBytes(b);return HexFormat.of().formatHex(b);}
+ private void audit(String action,String outcome,String token){String fingerprint=token==null?"unknown":Integer.toHexString(token.hashCode());audits.save(new AuditEvent(action,outcome,fingerprint));}
+ @Transactional public Map<String,Object> create(BigDecimal amount){if(amount==null||amount.signum()<=0||amount.scale()>2||amount.compareTo(new BigDecimal("100000"))>0)throw new ApiError(HttpStatus.BAD_REQUEST,"Invalid amount");String token=randomHex(16),pin=String.format("%08d",random.nextInt(100000000));cards.save(new Card(token,encoder.encode(pin),amount));audit("CREATE","SUCCESS",token);return Map.of("cardNumber",token,"pin",pin,"balance",amount);}
+ @Transactional public Result balance(String token,String pin){Result r=verify(token,pin,"BALANCE");return r.card()==null?r:new Result(r.card(),HttpStatus.OK,r.card().balance);}
+ @Transactional public Result redeem(String token,String pin,BigDecimal amount){if(amount==null||amount.signum()<=0||amount.scale()>2)throw new ApiError(HttpStatus.BAD_REQUEST,"Invalid amount");Result r=verify(token,pin,"REDEEM");if(r.card()==null)return r;Card c=r.card();if(c.balance.compareTo(amount)<0){audit("REDEEM","INSUFFICIENT",token);return new Result(null,HttpStatus.CONFLICT,null);}c.balance=c.balance.subtract(amount);audit("REDEEM","SUCCESS",token);return new Result(c,HttpStatus.OK,c.balance);}
+ public record Result(Card card,HttpStatus status,BigDecimal balance){}
+ private Result verify(String token,String pin,String action){Card c=cards.lockByToken(token).orElse(null);if(c==null){audit(action,"DENIED",token);return new Result(null,HttpStatus.UNAUTHORIZED,null);}if(c.locked){audit(action,"LOCKED",token);return new Result(null,HttpStatus.LOCKED,null);}if(!encoder.matches(pin,c.pinHash)){c.failedAttempts++;if(c.failedAttempts>=5){c.locked=true;audit("ALERT","FIVE_FAILED_PINS",token);}audit(action,"BAD_PIN",token);return new Result(null,HttpStatus.UNAUTHORIZED,null);}c.failedAttempts=0;audit(action,"AUTHORIZED",token);return new Result(c,HttpStatus.OK,c.balance);}
+}
